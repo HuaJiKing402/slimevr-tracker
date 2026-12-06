@@ -1,0 +1,21 @@
+[build]
+target = "xtensa-esp32s3-espidf"
+# esp-idf-sys 在 Windows 上要求 out_dir 长度 <= 88 字符，
+# 构建产物指到短目录绕开限制（不要用 subst/软链接，会失效）
+target-dir = "F:/bt"
+
+[target.'cfg(target_os = "espidf")']
+linker = "ldproxy"
+rustflags = ["--cfg", "espidf_time64"]
+
+[unstable]
+build-std = ["std", "panic_abort"]
+
+[env]
+MCU = "esp32s3"
+ESP_IDF_VERSION = "v5.5"
+ESP_IDF_TOOLS_INSTALL_DIR = "global"
+# target-dir 改到 F:/bt 后，esp-idf-sys 无法从 out_dir 推断工程根目录，
+# 会静默忽略项目根目录的 sdkconfig.defaults（分区表退回 1MB、tick 回到 100Hz）。
+# 这里显式给绝对路径。换机器/改目录要一起改。
+ESP_IDF_SDKCONFIG_DEFAULTS = { value = "F:/Codes/builtin/slimevr-tracker/sdkconfig.defaults", force = true }

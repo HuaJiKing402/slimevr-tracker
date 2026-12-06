@@ -1,0 +1,17 @@
+[package]
+name = "slimevr-tracker"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+esp-idf-sys = "0.39.0"
+esp-idf-hal = "0.48.0"
+esp-idf-svc = "0.54.2"
+log = "0.4"
+
+[build-dependencies]
+embuild = "0.33.7"
+
+[profile.release]
+opt-level = "s"
+debug = false
