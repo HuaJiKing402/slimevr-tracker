@@ -1,0 +1,11 @@
+[package]
+name = "slimevr-core"
+version = "1.0.0"
+edition = "2021"
+description = "掌控板系列 SlimeVR 追踪器的公共核心：IMU / 融合 / 协议 / 网络 / 应用循环"
+
+[dependencies]
+esp-idf-sys = "0.39.0"
+esp-idf-hal = "0.48.0"
+esp-idf-svc = "0.54.2"
+log = "0.4"

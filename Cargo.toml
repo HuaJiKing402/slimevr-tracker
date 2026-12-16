@@ -1,16 +1,13 @@
-[package]
-name = "slimevr-tracker"
-version = "1.0.0"
-edition = "2021"
+# 掌控板系列 SlimeVR 追踪器：公共核心 + 两块板子的固件
+#
+# 构建时进入对应板子目录（各自带 .cargo/config.toml，指定目标三元组 / MCU /
+# target-dir / sdkconfig.defaults）：
+#   cd boards/esp32s3 && cargo build --release   # 掌控板 3.0（ESP32-S3）
+#   cd boards/esp32   && cargo build --release   # 掌控板 2.0（ESP32）
 
-[dependencies]
-esp-idf-sys = "0.39.0"
-esp-idf-hal = "0.48.0"
-esp-idf-svc = "0.54.2"
-log = "0.4"
-
-[build-dependencies]
-embuild = "0.33.7"
+[workspace]
+resolver = "2"
+members = ["common", "boards/esp32s3", "boards/esp32"]
 
 [profile.release]
 opt-level = "s"

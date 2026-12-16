@@ -1,28 +1,58 @@
 # slimevr-tracker
 
-掌控板 3.0（ESP32-S3 + QMI8658C）的**原生 WiFi SlimeVR 追踪器**固件。
+掌控板系列（ESP32-S3 / ESP32 + QMI8658C）的**原生 WiFi SlimeVR 追踪器**固件。
 板子直接向 SlimeVR Server 说标准 UDP 协议，无线独立工作，**不需要 PC 桥接**。
 
 ```
-QMI8658C --I2C(1MHz)--> Mahony 融合(Z-up, 500Hz) --Z-up 直出--> WiFi UDP 6969(100Hz)--> SlimeVR Server
+QMI8658C --I2C--> Mahony 融合(Z-up, 500Hz) --Z-up 直出--> WiFi UDP 6969(100Hz)--> SlimeVR Server
 ```
 
-## 为什么是自研固件
+## 仓库结构
 
-官方 SlimeVR 固件的 `SensorTypeID` 只支持 MPU/BNO/BMI/ICM/LSM 系列，**没有 QMI8658**。
-本工程自行实现 SlimeVR 协议（布局对照 SlimeVR-Tracker-ESP 源码，经 Server v21.1.0 实测验证），
-握手时借用 ICM45686 的 ID（同为软融合 6 轴），Server 按普通旋转追踪器对待。
+两块板子共用同一套核心，差异只在板级初始化：
 
-## 硬件
+```
+slimevr-tracker/
+├── common/                  公共库 slimevr-core
+│   └── src/
+│       ├── imu.rs           QMI8658C 驱动（两板同一颗，0x6B/0x6A 自适应）
+│       ├── fusion.rs        Mahony（Z-up 直出）+ 零偏跟踪
+│       ├── protocol.rs      SlimeVR 包编解码
+│       ├── tracker.rs       UDP 发现 / 握手 / 发送状态机
+│       ├── wifi.rs          STA 连接与重连
+│       ├── config.rs        NVS 配置（支持编译期注入 WiFi 凭据）
+│       ├── console.rs       串口命令行封装（字节源由板级实现）
+│       └── app.rs           静止校准、500 Hz 主循环、命令、状态日志、诊断
+├── boards/
+│   ├── esp32s3/             掌控板 3.0（ESP32-S3）
+│   │   ├── src/main.rs      引脚 / I2C 1 MHz / 无命令行 / 启动流程
+│   │   ├── .cargo/config.toml   target=xtensa-esp32s3-espidf, target-dir=F:/bt
+│   │   ├── sdkconfig.defaults   16MB flash、USB-JTAG 控制台
+│   │   └── partitions.csv       4MB factory
+│   └── esp32/               掌控板 2.0（ESP32-D0WDQ6）
+│       ├── src/main.rs      引脚 / I2C 400 kHz / 启动流程
+│       ├── src/console.rs   UART0 字节源（CH9102 转 USB）
+│       ├── src/led.rs       WS2812 关灯（RMT driver_ng，GPIO17）
+│       ├── src/beep.rs      蜂鸣器（LEDC 2.7kHz，GPIO16）
+│       ├── .cargo/config.toml   target=xtensa-esp32-espidf, target-dir=F:/bt32
+│       ├── sdkconfig.defaults   8MB flash、UART0 控制台
+│       └── partitions.csv       3MB factory
+├── tools/provision.py       配网 / 监视 / 占口保护
+└── Cargo.toml               workspace
+```
 
-| 项 | 值 |
-| --- | --- |
-| 主控 | ESP32-S3（QFN56 v0.2），16 MB flash |
-| IMU | QMI8658C，I2C 0x6B，SCL=GPIO43 / SDA=GPIO44，总线 1 MHz |
-| 量程 | 加速度 ±8 g，陀螺 ±2048 dps，ODR 940 Hz（6DOF 同档），片内低通 |
-| 采样/融合 | 500 Hz（2x 过采样） |
-| 发送 | 100 Hz 旋转 + 1 Hz 心跳/传感器信息 |
-| 控制台 | 原生 USB（USB-Serial-JTAG），GPIO43/44 被 I2C 占用故不用 UART0 |
+## 硬件对照
+
+| 项 | 掌控板 3.0（ESP32-S3） | 掌控板 2.0（ESP32） |
+| --- | --- | --- |
+| flash | 16 MB | 8 MB |
+| IMU | QMI8658C @0x6B，SCL=GPIO43 / SDA=GPIO44，1 MHz | QMI8658C @0x6B，SCL=GPIO22 / SDA=GPIO23，400 kHz |
+| 量程 | 加速度 ±8 g，陀螺 ±2048 dps，ODR 940 Hz，片内低通 | 同左 |
+| 采样/融合 | 500 Hz（2x 过采样） | 同左 |
+| 发送 | 100 Hz 旋转 + 1 Hz 心跳/传感器信息 | 同左 |
+| 控制台 | USB-Serial-JTAG（驱动会 ISR 风暴，**命令行停用**，只输出日志） | UART0（CH9102 转 USB），命令可用 |
+| 板载外设 | — | P7=GPIO17 WS2812 ×3（上电关灯）、P6=GPIO16 无源蜂鸣器 |
+| 禁用引脚 | — | P8=GPIO26、P9=GPIO25 外接功放，固件不使用 |
 
 姿态约定：内部融合世界系 **Z 朝上**（经典 Mahony 约定，与旧项目一致），四元数 `[x,y,z,w]`
 表示机体→世界旋转；**上线直出 Z-up**（`quat()`），不做坐标系转换，协议字节不变。
@@ -35,42 +65,64 @@ QMI8658C --I2C(1MHz)--> Mahony 融合(Z-up, 500Hz) --Z-up 直出--> WiFi UDP 696
 依赖：espup 0.19（Xtensa Rust 1.97）、ESP-IDF v5.5（`~/.espressif`）、esptool（Python310\Scripts）。
 crates 走 rsproxy.cn 镜像，IDF 工具走 dl.espressif.cn。
 
+公共环境变量（每个新 shell 必设；`IDF_PATH` 让 esp-idf-sys 用本地 IDF，避免构建时访问 GitHub）：
+
 ```powershell
 $env:IDF_GITHUB_ASSETS='dl.espressif.cn/github_assets'
 $env:LIBCLANG_PATH='C:\Users\Admin\.rustup\toolchains\esp\xtensa-esp32-elf-clang\esp-clang\bin\libclang.dll'
+$env:IDF_PATH='C:\Users\Admin\.espressif\esp-idf\v5.5'
 $env:PATH='C:\Users\Admin\.rustup\toolchains\esp\xtensa-esp-elf\bin;C:\Users\Admin\.cargo\bin;C:\Users\Admin\AppData\Local\Programs\Python\Python310;C:\Users\Admin\AppData\Local\Programs\Python\Python310\Scripts;' + $env:PATH
-cd F:\Codes\builtin\slimevr-tracker
-cargo build --release
 ```
 
-构建产物在短路径 `F:/bt`（esp-idf-sys 的 Windows out_dir 88 字符限制）。
+**必须进入对应板子目录编译**（`.cargo/config.toml` 在各自目录里，决定 target / MCU / target-dir / sdkconfig）：
+
+```powershell
+# 掌控板 3.0（ESP32-S3）
+cd boards\esp32s3; cargo build --release      # 产物 F:\bt\xtensa-esp32s3-espidf\release\
+
+# 掌控板 2.0（ESP32）
+cd boards\esp32;   cargo build --release      # 产物 F:\bt32\xtensa-esp32-espidf\release\
+```
+
+3.0 无串口命令行，WiFi 凭据用环境变量在编译时注入（NVS 里有值仍然优先）：
+
+```powershell
+$env:SLIMEVR_WIFI_SSID='<ssid>'; $env:SLIMEVR_WIFI_PASS='<password>'; cargo build --release
+```
+
 **注意**：`.cargo/config.toml` 里 `ESP_IDF_SDKCONFIG_DEFAULTS` 与 `sdkconfig.defaults`
 里的分区表路径都是绝对路径，换机器/改目录要一起改，否则分区表会静默退回 1 MB 默认表。
 
-烧录（esptool；bootloader.bin / partition-table.bin 直接在 release 根目录）：
+烧录（esptool；bootloader.bin / partition-table.bin 在 release 根目录）：
 
 ```powershell
+# 掌控板 3.0（bootloader 在 0x0，16MB DIO）
 $r = "F:\bt\xtensa-esp32s3-espidf\release"
-# ELF → app 镜像
 esptool --chip esp32s3 elf2image -o F:\bt\app.bin -fm dio -ff 80m -fs 16MB "$r\slimevr-tracker"
-# 首次全量烧（S3 bootloader 在 0x0）；之后只改固件可只烧 0x10000
-esptool --port COM9 --chip esp32s3 --baud 921600 write-flash `
+esptool --port COMx --chip esp32s3 --baud 921600 write-flash `
   0x0 "$r\bootloader.bin" 0x8000 "$r\partition-table.bin" 0x10000 F:\bt\app.bin
+
+# 掌控板 2.0（bootloader 在 0x1000，8MB DIO）
+$r = "F:\bt32\xtensa-esp32-espidf\release"
+esptool --chip esp32 elf2image -o F:\bt32\app.bin -fm dio -ff 80m -fs 8MB "$r\slimevr-tracker"
+esptool --port COMx --chip esp32 --baud 921600 write-flash `
+  0x1000 "$r\bootloader.bin" 0x8000 "$r\partition-table.bin" 0x10000 F:\bt32\app.bin
 ```
 
-烧录前确保 COM9 空闲（先停掉占口的 provision.py / Server）。
+之后只改固件时可只烧 `0x10000` 的 app。烧录前确保串口空闲（先停掉占口的 provision.py / Server）。
 
 ## 配网
 
-固件启动后若 NVS 无 WiFi 凭据，进入配网模式。用配套工具（密码不进聊天记录）：
+- **掌控板 2.0**：NVS 无凭据时进入配网模式，可用 `tools/provision.py` 或串口命令。
+- **掌控板 3.0**：命令行停用，只能编译期注入 `SLIMEVR_WIFI_SSID` / `SLIMEVR_WIFI_PASS`。
 
 ```powershell
-python tools\provision.py          # 交互式：输入 SSID/密码，板子保存后自动连接
+python tools\provision.py          # 交互式：输入 SSID/密码，板子保存后自动连接（2.0 用）
 python tools\provision.py --monitor  # 只看日志
 python tools\provision.py --cmd "status"
 ```
 
-串口命令（115200，`\n` 结尾）：
+串口命令（2.0，115200，`\n` 结尾）：
 
 | 命令 | 作用 |
 | --- | --- |
@@ -79,6 +131,7 @@ python tools\provision.py --cmd "status"
 | `pos <名称\|编号>` | 佩戴位置提示：waist=5 chest=4 hip=6 left_foot=11 等（立即生效） |
 | `status` | 打印连接状态、MAC、四元数、零偏 |
 | `diag` | 采 500 样本打印陀螺/加计每轴均值与标准差、模长统计（排查传感器数据） |
+| `beep [ms]` | 蜂鸣器响 ms 毫秒（默认 300，仅 2.0） |
 | `reboot` | 重启 |
 
 ## Server 端配置
@@ -92,10 +145,12 @@ python tools\provision.py --cmd "status"
 
 ## 已知事项
 
+- **3.0 的 USB-Serial-JTAG 驱动会引发 ISR 风暴**（`usb_serial_jtag_isr_handler_default` 反复进入，
+  CPU0 卡在中断里，NVS 初始化推进不下去 → `Interrupt wdt timeout on CPU0` 无限重启），
+  所以 3.0 不安装该驱动、不提供命令行；日志仍走默认控制台输出。
 - **DTR/RTS 复位是 USB-Serial-JTAG 硬件行为，固件无法禁用。**
   SlimeVR Server 会自动打开串口并拉低 DTR 把板子按住复位。
   正常 VR 使用：板子电池供电、不插 USB，无此问题。
-  插 USB 调试时：运行 `python tools\provision.py --monitor` 占住端口即可阻止 Server 抢口。
 - WiFi 已关省电（`CONFIG_ESP_WIFI_PS_NONE` + 运行时 `esp_wifi_set_ps`），避免持续 UDP 断流。
 - 6 轴融合 yaw 无绝对参考，长时间会漂；用 Server 的 yaw reset 纠正。
   板载 MMC5603NJ 磁力计（0x30）未接入，后续可做 200 Hz yaw 修正。
@@ -106,38 +161,25 @@ python tools\provision.py --cmd "status"
 ## 关键实现要点（调试教训）
 
 1. **QMI8658 初始化必须"先关后开"**：`CTRL7(0x08)=0x00` → 20 ms → 配 `CTRL1/2/3/5`
-   → 20 ms → `CTRL7=0x03` → 50 ms。QMI8658 是独立芯片，ESP32 复位不会复位它；
+   → 20 ms → `CTRL7=0x03` → 50 ms。QMI8658 是独立芯片，MCU 复位不会复位它；
    上一份固件可能已使能传感器，在使能状态下改量程/ODR 会锁死陀螺输出（读到 garbage）。
 2. **CTRL1 必须写 0x60（含 bit6 地址自动递增）**，不是 0x20。少了 bit6，从 0x35
    突发读 12 字节会反复读同一寄存器，表现为**三轴读数完全相同**。配合小端解析。
 3. **Mahony 重力参考是 R^T·e_z（旋转矩阵第三行），不是 R·e_z（第三列）**。
    q 表示机体→世界，要把世界 up 转进机体系与实测重力比较；写反会让姿态收敛到
    错误平衡点（静止 tilt 卡在 ~11°）。Z-up 下 `v=[2(xz-wy), 2(yz+wx), 1-2(x²+y²)]`。
-   上线四元数 = `s·[x-w, y+z, z-y, w+x]`（s=√0.5，即左乘 R_x(-90°)）。
 4. **100 Hz 发送按迭代驱动**（500 Hz 主循环每 5 次发一次），不要再叠加"距上次 ≥10 ms"
    时间门控——两者会因循环抖动互相打架，把速率压到 70~90 Hz。
 5. 陀螺偶发刷新毛刺（diag 见过瞬时 16 dps），方差判静止 + 在线零偏可吸收。
-
-## 实测验证（2026-12-07，Server v21.1.0）
-
-| 指标 | 数值 |
-| --- | --- |
-| 采样率 | 500/s 稳定 |
-| 旋转发送 | 100/s |
-| I2C 读错误 | 0 |
-| 静止 tilt | 0.0~0.2° |
-| 陀螺零偏 | (1.74, 0.61, 0.17) dps（在线收敛） |
-| 合加速度 | 1.002 g |
-| Server | `Sensor 0 ... status: 1`，`mag NOT_SUPPORTED`，持续收旋转 |
+6. **2.0 关灯用 RMT driver_ng**（40 MHz 分辨率，bit0=16/34 tick、bit1=32/18 tick，发 9 字节全 0）：
+   legacy RMT 在 IDF 5.5 默认会 `abort`；GPU/CPU 主频不定（160 MHz）时 bit-bang 会算错时序把灯刷白。
+   ESP32 上 `rmt_transmit_config_t.loop_count` 只能为 0。
+7. **2.0 的 I2C 引脚固定，不做自动扫描**：P8/P9 外接功放、P6/P7 是蜂鸣器和灯，
+   盲扫会把脉冲打进功放和灯珠。
 
 ## 文件
 
-- `src/main.rs`：启动流程 + 500 Hz 主循环 + 串口命令
-- `src/imu.rs`：QMI8658 驱动
-- `src/fusion.rs`：Mahony（Z-up 直出）+ 零偏跟踪
-- `src/protocol.rs`：SlimeVR 包编解码
-- `src/tracker.rs`：UDP 发现/握手/发送状态机
-- `src/wifi.rs`：STA 连接与重连
-- `src/config.rs`：NVS 配置
-- `src/console.rs`：USB 串口命令输入
+- `common/src/`：公共核心（见上）
+- `boards/esp32s3/src/main.rs`：掌控板 3.0 板级初始化
+- `boards/esp32/src/`：掌控板 2.0 板级初始化 + LED / 蜂鸣器 / UART0 控制台
 - `tools/provision.py`：配网 / 监视 / 占口保护

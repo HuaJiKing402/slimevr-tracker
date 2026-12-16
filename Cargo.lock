@@ -1204,7 +1204,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
-name = "slimevr-tracker"
+name = "slimevr-core"
+version = "1.0.0"
+dependencies = [
+ "esp-idf-hal",
+ "esp-idf-svc",
+ "esp-idf-sys",
+ "log",
+]
+
+[[package]]
+name = "slimevr-tracker-esp32"
 version = "1.0.0"
 dependencies = [
  "embuild",
@@ -1212,6 +1222,19 @@ dependencies = [
  "esp-idf-svc",
  "esp-idf-sys",
  "log",
+ "slimevr-core",
+]
+
+[[package]]
+name = "slimevr-tracker-esp32s3"
+version = "1.0.0"
+dependencies = [
+ "embuild",
+ "esp-idf-hal",
+ "esp-idf-svc",
+ "esp-idf-sys",
+ "log",
+ "slimevr-core",
 ]
 
 [[package]]

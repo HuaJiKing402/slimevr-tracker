@@ -1,105 +1,53 @@
-//! slimevr-tracker：掌控板 3.0（ESP32-S3 + QMI8658C）原生 WiFi SlimeVR 追踪器。
-//!
-//! 数据链路：QMI8658 --I2C--> Mahony(Z-up) --转Y-up--> UDP 6969 --> SlimeVR Server
-//! 单主循环：500 Hz 采样/融合，100 Hz 发送旋转，非阻塞处理网络与串口命令。
-//! 无 PC 桥接、无 USB 数据依赖；正常使用时电池供电即可。
+//! 两板共用的应用逻辑：静止校准、500 Hz 主循环、串口命令、状态日志、诊断。
 
-mod config;
-mod console;
-mod fusion;
-mod imu;
-mod protocol;
-mod tracker;
-mod wifi;
-
+use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
-use esp_idf_hal::i2c::{I2cConfig, I2cDriver};
-use esp_idf_hal::peripherals::Peripherals;
-use esp_idf_hal::units::Hertz;
-use esp_idf_svc::eventloop::EspSystemEventLoop;
-use esp_idf_svc::log::EspLogger;
-use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
+use esp_idf_svc::nvs::{EspNvs, NvsDefault};
 
-const SAMPLE_PERIOD: Duration = Duration::from_micros(2000); // 500 Hz
-const SEND_EVERY: u32 = 5; // 每 5 个样本发一次旋转 → 100 Hz
+use crate::config::{self, Config};
+use crate::console::Console;
+use crate::fusion::{self, Mahony};
+use crate::imu::Qmi8658;
+use crate::tracker::Tracker;
+use crate::wifi;
+
+pub const SAMPLE_PERIOD: Duration = Duration::from_micros(2000); // 500 Hz
+pub const SEND_EVERY: u32 = 5; // 每 5 个样本发一次旋转 → 100 Hz
 const CALM_BLOCK: u32 = 50; // 0.1 s 一块
 const CALM_BLOCKS: u32 = 5; // 连续 5 块静止 = 0.5 s 完成校准
 const CALM_STD_DPS: f32 = 1.0; // 块内陀螺每轴标准差阈值（判静止用方差，与零偏大小无关）
 
-enum CmdAction {
+/// 板级钩子：主循环每轮调用 + 板级专有命令。
+pub trait BoardHooks {
+    /// 每轮主循环调用（蜂鸣器到期关断等），默认空实现。
+    fn tick(&mut self) {}
+    /// 处理板级专有命令；返回 true 表示已消费该行。
+    fn handle_command(&mut self, _line: &str) -> bool {
+        false
+    }
+}
+
+/// 没有板级外设钩子的板子（掌控板 3.0）用这个。
+pub struct NoBoardHooks;
+
+impl BoardHooks for NoBoardHooks {}
+
+pub enum CmdAction {
     None,
     Reboot,
 }
 
-fn main() {
-    esp_idf_svc::sys::link_patches();
-    EspLogger::initialize_default();
-    log::info!("=== slimevr-tracker 1.0 (ESP32-S3 + QMI8658C) ===");
-
-    let peripherals = Peripherals::take().unwrap();
-    console::init();
-    let mut console = console::Console::new();
-
-    let nvs_part = EspDefaultNvsPartition::take().unwrap();
-    let nvs = EspNvs::new(nvs_part.clone(), "cfg", true).unwrap();
-    let mut cfg = config::load(&nvs);
-    let sysloop = EspSystemEventLoop::take().unwrap();
-
-    // ---- IMU 初始化（失败重试，期间响应串口命令）----
-    let i2c = I2cDriver::new(
-        peripherals.i2c0,
-        peripherals.pins.gpio44, // SDA
-        peripherals.pins.gpio43, // SCL
-        &I2cConfig::new().baudrate(Hertz(1_000_000)),
-    )
-    .unwrap();
-    let mut imu = imu::Qmi8658::new(i2c);
-    loop {
-        match imu.init() {
-            Ok(()) => {
-                log::info!("QMI8658 就绪: ±8g / ±2048dps / ODR 1kHz");
-                break;
-            }
-            Err(e) => {
-                log::warn!("IMU 初始化失败: {e}，1s 后重试");
-                idle_wait(&mut console, &nvs, &mut cfg, Duration::from_secs(1));
-            }
-        }
-    }
-
-    // ---- 配网（NVS 无凭据时等待串口命令）----
-    while cfg.ssid.is_empty() {
-        log::info!("未配置 WiFi。串口发送: wifi <SSID> <密码>（或用 tools/provision.py）");
-        idle_wait(&mut console, &nvs, &mut cfg, Duration::from_millis(500));
-    }
-
-    // ---- WiFi 连接（失败重试）----
-    let mut wifi = wifi::create(
-        peripherals.modem,
-        sysloop,
-        nvs_part.clone(),
-        &cfg.ssid,
-        &cfg.pass,
-    )
-    .expect("WiFi 初始化失败");
-    let local_ip = loop {
-        match wifi::bring_up(&mut wifi) {
-            Ok(ip) => break ip,
-            Err(e) => {
-                log::warn!("{e}，3s 后重试");
-                idle_wait(&mut console, &nvs, &mut cfg, Duration::from_secs(3));
-            }
-        }
-    };
-    let mac = wifi::sta_mac();
-    log::info!(
-        "WiFi MAC {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X} — 加入 Server 的 knownDevices",
-        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-    );
-
-    // ---- 静止校准：用方差判静止（与零偏无关），均值定零偏 + 重力定初始倾角 ----
-    let mut fusion = fusion::Mahony::new();
+/// 静止校准：用块内方差判静止（与零偏大小无关），均值定零偏 + 重力定初始倾角。
+/// 返回最后一帧加速度，供主循环计算 tilt。
+pub fn calibrate(
+    imu: &mut Qmi8658,
+    fusion: &mut Mahony,
+    console: &mut Console,
+    nvs: &EspNvs<NvsDefault>,
+    cfg: &mut Config,
+    local_ip: Ipv4Addr,
+) -> [f32; 3] {
     log::info!("静止校准：请把板子放稳约 1 秒");
     let mut calm_blocks = 0u32;
     let mut gsum = [0f32; 3];
@@ -147,7 +95,9 @@ fn main() {
                         fusion.init_from_acc([asum[0] / tn, asum[1] / tn, asum[2] / tn]);
                         log::info!(
                             "校准完成: bias({:.2},{:.2},{:.2})dps",
-                            fusion.bias_dps[0], fusion.bias_dps[1], fusion.bias_dps[2]
+                            fusion.bias_dps[0],
+                            fusion.bias_dps[1],
+                            fusion.bias_dps[2]
                         );
                         break;
                     }
@@ -165,8 +115,8 @@ fn main() {
         }
         if let Some(line) = console.poll() {
             if line == "status" {
-                log_status(&cfg, &fusion, None, local_ip, t0.elapsed());
-            } else if matches!(handle_cmd(&line, &nvs, &mut cfg), CmdAction::Reboot) {
+                log_status(cfg, fusion, None, local_ip, t0.elapsed());
+            } else if matches!(handle_cmd(&line, nvs, cfg), CmdAction::Reboot) {
                 reboot();
             }
         }
@@ -181,9 +131,23 @@ fn main() {
         }
         std::thread::sleep(Duration::from_millis(2));
     }
+    last_acc
+}
 
-    // ---- 主循环 ----
-    let mut tracker = tracker::Tracker::new(cfg.server).unwrap();
+/// 500 Hz 主循环：采样 → 融合 → 100 Hz 发送旋转，非阻塞处理网络与串口命令。
+pub fn run(
+    imu: &mut Qmi8658,
+    fusion: &mut Mahony,
+    cfg: &mut Config,
+    nvs: &EspNvs<NvsDefault>,
+    console: &mut Console,
+    wifi: &mut wifi::Wifi,
+    local_ip: Ipv4Addr,
+    last_acc: [f32; 3],
+    board: &mut dyn BoardHooks,
+) {
+    let mut tracker = Tracker::new(cfg.server).unwrap();
+    let mut last_acc = last_acc;
     let mut iter: u32 = 0;
     let mut samples = 0u32;
     let mut errs = 0u32;
@@ -217,22 +181,25 @@ fn main() {
         }
 
         iter = iter.wrapping_add(1);
+        board.tick();
         tracker.poll_rx();
         tracker.tick(fusion.quat(), cfg.position, iter % SEND_EVERY == 0);
 
         if let Some(line) = console.poll() {
             if line == "status" {
-                log_status(&cfg, &fusion, Some(&tracker), local_ip, boot.elapsed());
+                log_status(cfg, fusion, Some(&tracker), local_ip, boot.elapsed());
             } else if line == "diag" {
-                diag(&mut imu);
-            } else if matches!(handle_cmd(&line, &nvs, &mut cfg), CmdAction::Reboot) {
+                diag(imu);
+            } else if board.handle_command(&line) {
+                // 板级命令已消费
+            } else if matches!(handle_cmd(&line, nvs, cfg), CmdAction::Reboot) {
                 reboot();
             }
             tracker.set_static_server(cfg.server);
         }
 
         if last_wifi_check.elapsed() >= Duration::from_secs(5) {
-            wifi::ensure_connected(&mut wifi);
+            wifi::ensure_connected(wifi);
             last_wifi_check = Instant::now();
         }
 
@@ -257,10 +224,10 @@ fn main() {
 }
 
 /// 等待一段时间，期间保持串口命令响应。
-fn idle_wait(
-    console: &mut console::Console,
+pub fn idle_wait(
+    console: &mut Console,
     nvs: &EspNvs<NvsDefault>,
-    cfg: &mut config::Config,
+    cfg: &mut Config,
     dur: Duration,
 ) {
     let t = Instant::now();
@@ -274,7 +241,7 @@ fn idle_wait(
     }
 }
 
-fn handle_cmd(line: &str, nvs: &EspNvs<NvsDefault>, cfg: &mut config::Config) -> CmdAction {
+pub fn handle_cmd(line: &str, nvs: &EspNvs<NvsDefault>, cfg: &mut Config) -> CmdAction {
     let mut parts = line.splitn(2, ' ');
     let cmd = parts.next().unwrap_or("");
     let rest = parts.next().unwrap_or("");
@@ -336,18 +303,18 @@ fn handle_cmd(line: &str, nvs: &EspNvs<NvsDefault>, cfg: &mut config::Config) ->
         }
         "reboot" => return CmdAction::Reboot,
         "help" => {
-            log::info!("命令: wifi <SSID> <密码> | server <IP|auto> | pos <名称|编号> | status | reboot");
+            log::info!("命令: wifi <SSID> <密码> | server <IP|auto> | pos <名称|编号> | status | diag | reboot（beep 仅掌控板 2.0）");
         }
         _ => log::warn!("未知命令: {line}（发送 help 查看）"),
     }
     CmdAction::None
 }
 
-fn log_status(
-    cfg: &config::Config,
-    fusion: &fusion::Mahony,
-    tracker: Option<&tracker::Tracker>,
-    local_ip: std::net::Ipv4Addr,
+pub fn log_status(
+    cfg: &Config,
+    fusion: &Mahony,
+    tracker: Option<&Tracker>,
+    local_ip: Ipv4Addr,
     uptime: Duration,
 ) {
     let mac = wifi::sta_mac();
@@ -367,14 +334,14 @@ fn log_status(
     );
 }
 
-fn reboot() -> ! {
+pub fn reboot() -> ! {
     log::info!("重启...");
     std::thread::sleep(Duration::from_millis(300));
     unsafe { esp_idf_sys::esp_restart() }
 }
 
 /// 诊断：采 500 个样本，打印陀螺/加计每轴均值与标准差、模长统计。
-fn diag(imu: &mut imu::Qmi8658) {
+pub fn diag(imu: &mut Qmi8658) {
     let n = 500u32;
     let mut gs = [0f32; 3];
     let mut g2 = [0f32; 3];
